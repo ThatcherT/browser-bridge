@@ -92,6 +92,13 @@ When working in this repo, you can edit and test daemon code without restarting 
 
 `click`, `type`, and `wait_for` accept `role` + `name` (ARIA role and accessible name, resolved via the CDP Accessibility tree). This is the most robust addressing scheme: it spans open shadow roots and same-process iframes, and survives DOM churn on hostile SPAs — sites keep roles/names stable because screen readers depend on them. LinkedIn's post composer, which defeats every CSS-selector strategy, resolves instantly as `role: "textbox", name: "Text editor for creating content"`. Fall back to observe `id`s, then CSS selectors. When ids go stale mid-flow, click/type automatically fall back to the element's last-observed screen coordinates.
 
+## Dialogs and file uploads
+
+- **"Leave site?" (`beforeunload`)** is answered Leave automatically on `navigate` and tab closes.
+- **`alert` / `confirm` / `prompt`** freeze the page. The action that opens one returns `dialog` on its result (or an error naming it, if the action is stuck behind it), and every other tool fails fast with the dialog's text until `handle_dialog` answers it. Nothing is auto-answered: OK vs Cancel on a `confirm` is the session's decision.
+- **File uploads**: `click` on an upload control returns `file_chooser` instead of opening the OS picker; follow with `upload_file` and `paths`. Or skip the click and target the input with `upload_file` + `selector`. The picker is only intercepted during a bridge input action, so a human clicking Upload in the same tab still gets the real one.
+- All of this depends on the debugger being attached to the tab (any click/type/eval/navigate attaches it). A dialog that was already open before the bridge touched the tab is not reported, but `handle_dialog` with that `tab_id` still answers it.
+
 ## Escape hatch: Playwright over CDP
 
 If a page defeats the bridge entirely, drive the user's real browser with Playwright:
@@ -127,6 +134,8 @@ If a page defeats the bridge entirely, drive the user's real browser with Playwr
 | `get_element_info` | Get element attributes/position |
 | `wait_for` | Wait for an element by selector or role+name |
 | `scroll` | Scroll page or element |
+| `handle_dialog` | Answer an `alert` / `confirm` / `prompt` dialog (OK, Cancel, prompt text) |
+| `upload_file` | Choose file(s) for a file input without the OS file picker |
 | `reload_extension` | Reload the extension from disk (development) |
 | `close_tab` | Close one tab by id — tidy up tabs you opened |
 | `close_session_tabs` | Close every tab in this session's tab group |

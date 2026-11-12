@@ -81,7 +81,7 @@ async function closeSessionTabs(sessionId) {
   try {
     const tabs = await chrome.tabs.query({ groupId: session.groupId });
     if (tabs.length > 0) {
-      await chrome.tabs.remove(tabs.map((t) => t.id));
+      await removeTabs(tabs.map((t) => t.id));
       closed = tabs.length;
     }
   } catch {
@@ -205,7 +205,7 @@ function connect() {
     }
 
     try {
-      const data = await handleRequest(msg.action, msg.params || {}, msg.sessionId);
+      const data = await handleRequestGuarded(msg.action, msg.params || {}, msg.sessionId);
       safeSend(socket, { id: msg.id, success: true, data });
     } catch (err) {
       safeSend(socket, { id: msg.id, success: false, error: err.message });
@@ -407,14 +407,17 @@ async function _attachDebuggerImpl(tabId) {
     await chrome.debugger.attach({ tabId }, "1.3");
   } catch (err) {
     if (err.message.includes("Already attached")) {
-      // Another context attached it — safe to proceed
+      // Attached before this service worker (re)started — safe to proceed, but
+      // re-enable Page events so the dialog handler below keeps working.
       debuggerAttached.add(tabId);
+      await enablePageEvents(tabId);
       return;
     }
     throw new Error(`Failed to attach debugger to tab ${tabId}: ${err.message}`);
   }
 
   debuggerAttached.add(tabId);
+  await enablePageEvents(tabId);
 
   // Make backgrounded tabs report visibilityState === "visible" so pages
   // like LinkedIn that pause their own SPA when hidden keep running layout.
@@ -450,8 +453,306 @@ async function detachDebugger(tabId) {
 }
 
 chrome.debugger.onDetach.addListener((source) => {
-  if (source.tabId) debuggerAttached.delete(source.tabId);
+  if (!source.tabId) return;
+  debuggerAttached.delete(source.tabId);
+  openDialogs.delete(source.tabId);
+  pendingChoosers.delete(source.tabId);
+  chooserIntercepts.delete(source.tabId);
 });
+
+// Page events are needed for Page.javascriptDialogOpening (see below).
+async function enablePageEvents(tabId) {
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "Page.enable");
+  } catch (err) {
+    console.warn("[claude-browser-bridge] Page.enable failed:", err && err.message);
+  }
+}
+
+// "Leave site? Changes you made may not be saved." Chrome shows this
+// beforeunload prompt once a page has had a user gesture, and our CDP input
+// counts as one, so any form we touched would trap the next navigation until
+// a human clicked Leave. Nobody is there to click it, and the caller already
+// decided to leave, so accept it. alert/confirm/prompt are left alone: their
+// answer is a page-level decision, not ours.
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  const tabId = source.tabId;
+  if (!tabId) return;
+  if (method === "Page.javascriptDialogOpening") {
+    if (params && params.type === "beforeunload") {
+      chrome.debugger
+        .sendCommand({ tabId }, "Page.handleJavaScriptDialog", { accept: true })
+        .catch(() => {});
+      return;
+    }
+    const dialog = {
+      type: params.type,
+      message: params.message || "",
+      ...(params.type === "prompt" ? { default_prompt: params.defaultPrompt || "" } : {}),
+    };
+    openDialogs.set(tabId, dialog);
+    for (const notify of dialogWaiters) notify(tabId, dialog);
+  } else if (method === "Page.javascriptDialogClosed") {
+    openDialogs.delete(tabId);
+  } else if (method === "Page.fileChooserOpened") {
+    pendingChoosers.set(tabId, {
+      backendNodeId: params.backendNodeId,
+      multiple: params.mode === "selectMultiple",
+    });
+  }
+});
+
+// --- alert / confirm / prompt ---
+//
+// An open dialog freezes the page's renderer: Runtime.evaluate, script
+// injection and screenshots all wait on it, so one alert() used to hang every
+// later call until a human clicked it. Instead the dialog is recorded here and
+// handed back to the session, which answers it with handle_dialog:
+//   - the action that opened it gets `dialog` on its result, or (when the
+//     action itself is stuck behind the dialog) an error describing it
+//   - any action started while it is open fails fast with the same error
+const openDialogs = new Map(); // tabId → { type, message, default_prompt? }
+const dialogWaiters = new Set(); // (tabId, dialog) => void, one per in-flight request
+
+// Actions that still work, or are needed, while a dialog is open.
+const DIALOG_EXEMPT = new Set([
+  "handle_dialog", "list_tabs", "get_tab_info", "reload_extension",
+  "close_tab", "close_session_tabs", "close_tab_groups",
+]);
+// Actions that can open a dialog or file chooser as a direct result.
+const REPORTS_SIDE_EFFECTS = new Set(["click", "press_key", "type", "fill_form"]);
+const SIDE_EFFECT_WAIT_MS = 150;
+
+function describeDialog(tabId, dialog) {
+  const answer = dialog.type === "alert"
+    ? "handle_dialog"
+    : dialog.type === "prompt"
+      ? `handle_dialog with accept true/false and prompt_text (default "${dialog.default_prompt || ""}")`
+      : "handle_dialog with accept true (OK) or false (Cancel)";
+  return `A JavaScript ${dialog.type} dialog is open on tab ${tabId}: ${JSON.stringify(dialog.message)}. ` +
+    `The page is frozen until it is answered. Call ${answer}.`;
+}
+
+// Is this tab one the request could be acting on? An explicit tab_id is
+// exact; otherwise any tab in the session's group; with no session, any tab.
+async function dialogInScope(tabId, params, sessionId) {
+  if (params.tab_id !== undefined && params.tab_id !== null) return tabId === params.tab_id;
+  if (!sessionId) return true;
+  const session = sessionGroups.get(sessionId);
+  if (!session) return false;
+  try {
+    return (await chrome.tabs.get(tabId)).groupId === session.groupId;
+  } catch {
+    return false;
+  }
+}
+
+async function findOpenDialog(params, sessionId) {
+  for (const [tabId, dialog] of openDialogs) {
+    if (await dialogInScope(tabId, params, sessionId)) return { tabId, dialog };
+  }
+  return null;
+}
+
+async function handleRequestGuarded(action, params, sessionId) {
+  if (DIALOG_EXEMPT.has(action)) return handleRequest(action, params, sessionId);
+
+  const already = await findOpenDialog(params, sessionId);
+  if (already) throw new Error(describeDialog(already.tabId, already.dialog));
+
+  let notify;
+  const interrupted = new Promise((_, reject) => {
+    notify = (tabId, dialog) => {
+      dialogInScope(tabId, params, sessionId).then((hit) => {
+        if (hit) reject(new Error(`${action} opened a dialog and is waiting on it. ${describeDialog(tabId, dialog)}`));
+      });
+    };
+  });
+  interrupted.catch(() => {});
+  dialogWaiters.add(notify);
+
+  const work = handleRequest(action, params, sessionId);
+  work.catch(() => {}); // may settle long after the interrupt won the race
+  try {
+    const result = await Promise.race([work, interrupted]);
+    if (!REPORTS_SIDE_EFFECTS.has(action) || !result || typeof result !== "object") return result;
+
+    // The dialog / chooser event trails the input event; give it a beat so
+    // the action that caused it is the one that reports it.
+    await new Promise((resolve) => setTimeout(resolve, SIDE_EFFECT_WAIT_MS));
+    const opened = await findOpenDialog(params, sessionId);
+    if (opened) {
+      result.dialog = { ...opened.dialog, tab_id: opened.tabId, next: describeDialog(opened.tabId, opened.dialog) };
+    }
+    for (const [tabId, chooser] of pendingChoosers) {
+      if (chooser.reported || !(await dialogInScope(tabId, params, sessionId))) continue;
+      chooser.reported = true;
+      result.file_chooser = {
+        tab_id: tabId,
+        multiple: chooser.multiple,
+        next: "This opened a file picker. Call upload_file with paths (absolute) to choose the file(s).",
+      };
+    }
+    return result;
+  } finally {
+    dialogWaiters.delete(notify);
+  }
+}
+
+// Answer the open dialog. Deliberately avoids attachDebugger: its liveness
+// probe is a Runtime.evaluate, which would itself hang behind the dialog.
+async function handleDialog(params, sessionId) {
+  let tabId = params.tab_id;
+  if (tabId === undefined || tabId === null) {
+    const open = await findOpenDialog(params, sessionId);
+    tabId = open ? open.tabId : await resolveTabId(undefined, sessionId);
+  }
+  const known = openDialogs.get(tabId);
+  if (!debuggerAttached.has(tabId)) {
+    // A dialog that opened before we were listening: attach and answer blind.
+    try {
+      await chrome.debugger.attach({ tabId }, "1.3");
+    } catch (err) {
+      if (!err.message.includes("Already attached")) throw new Error(`Cannot reach tab ${tabId}: ${err.message}`);
+    }
+    debuggerAttached.add(tabId);
+    chrome.debugger.sendCommand({ tabId }, "Page.enable").catch(() => {});
+  }
+  const accept = params.accept !== false;
+  const args = { accept };
+  if (params.prompt_text !== undefined && params.prompt_text !== null) args.promptText = String(params.prompt_text);
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "Page.handleJavaScriptDialog", args);
+  } catch (err) {
+    openDialogs.delete(tabId);
+    if (/no dialog/i.test(err.message)) throw new Error(`No JavaScript dialog is open on tab ${tabId}`);
+    throw err;
+  }
+  openDialogs.delete(tabId);
+  return { tab_id: tabId, accepted: accept, ...(known || {}) };
+}
+
+// --- File uploads ---
+//
+// A native file picker is an OS window: nothing here can click it, and it
+// would sit open on the user's desktop. While one of our input actions is in
+// flight we ask Chrome to hand us the chooser instead of showing it
+// (Page.setInterceptFileChooserDialog); the request is parked here until
+// upload_file supplies the paths. Interception is switched off again right
+// after, so a human clicking Upload in the same tab still gets a real picker.
+const pendingChoosers = new Map(); // tabId → { backendNodeId, multiple, reported? }
+const chooserIntercepts = new Map(); // tabId → number of in-flight actions
+
+async function withFileChooserIntercept(tabId, fn) {
+  await attachDebugger(tabId);
+  pendingChoosers.delete(tabId); // a new action supersedes an unanswered chooser
+  const depth = (chooserIntercepts.get(tabId) || 0) + 1;
+  chooserIntercepts.set(tabId, depth);
+  if (depth === 1) {
+    try {
+      await cdpSend(tabId, "Page.setInterceptFileChooserDialog", { enabled: true });
+    } catch (err) {
+      console.warn("[claude-browser-bridge] file chooser interception unavailable:", err && err.message);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    // Outlive the side-effect wait in handleRequestGuarded.
+    setTimeout(() => {
+      const left = (chooserIntercepts.get(tabId) || 1) - 1;
+      if (left > 0) return chooserIntercepts.set(tabId, left);
+      chooserIntercepts.delete(tabId);
+      chrome.debugger
+        .sendCommand({ tabId }, "Page.setInterceptFileChooserDialog", { enabled: false })
+        .catch(() => {});
+    }, SIDE_EFFECT_WAIT_MS + 350);
+  }
+}
+
+// Runs in the page: resolve `selector` (or the page's only file input) to an
+// <input type=file>, looking inside the match too, since the visible control
+// is usually a styled button or label wrapped around a hidden input.
+const FIND_FILE_INPUT = `(function (selector) {
+  const isFile = (el) => el && el.tagName === "INPUT" && el.type === "file";
+  if (selector) {
+    const el = document.querySelector(selector);
+    if (!el) return { error: "Element not found: " + selector };
+    if (isFile(el)) return el;
+    if (el.tagName === "LABEL" && isFile(el.control)) return el.control;
+    const inner = el.querySelector('input[type="file"]');
+    if (inner) return inner;
+    return { error: selector + " is not a file input and contains none. Click it, then call upload_file without a selector." };
+  }
+  const all = document.querySelectorAll('input[type="file"]');
+  if (all.length === 1) return all[0];
+  return { error: all.length === 0
+    ? "No file input on this page yet. Click the upload control first, then call upload_file."
+    : "This page has " + all.length + " file inputs. Pass a selector, or click the upload control first." };
+})`;
+
+async function uploadFile(tabId, params) {
+  const paths = params.paths;
+  if (!Array.isArray(paths) || paths.length === 0) throw new Error("Missing required parameter: paths");
+  await attachDebugger(tabId);
+
+  const target = { files: paths };
+  let via;
+  if (params.role || params.name) {
+    target.backendNodeId = await axFind(tabId, params.role, params.name);
+    via = axLabel(params);
+  } else if (params.selector || params.id) {
+    via = resolveTargetSelector(params);
+  } else if (pendingChoosers.has(tabId)) {
+    target.backendNodeId = pendingChoosers.get(tabId).backendNodeId;
+    via = "pending file chooser";
+  }
+
+  if (!target.backendNodeId) {
+    const res = await cdpSend(tabId, "Runtime.evaluate", {
+      expression: `${FIND_FILE_INPUT}(${JSON.stringify(via || null)})`,
+    });
+    const obj = res.result || {};
+    if (obj.subtype !== "node") {
+      const info = await cdpSend(tabId, "Runtime.callFunctionOn", {
+        objectId: obj.objectId, functionDeclaration: "function () { return this.error; }", returnByValue: true,
+      }).catch(() => null);
+      throw new Error(`upload_file: ${(info && info.result && info.result.value) || "could not resolve a file input"}`);
+    }
+    target.objectId = obj.objectId;
+    via = via || "the page's only file input";
+  }
+
+  try {
+    await cdpSend(tabId, "DOM.setFileInputFiles", target);
+  } catch (err) {
+    throw new Error(`upload_file: ${err.message}`);
+  }
+  pendingChoosers.delete(tabId);
+  return { uploaded: paths, target: via };
+}
+
+// chrome.tabs.remove raises the same prompt and does not resolve until it is
+// answered, so closes go through here.
+async function removeTabs(tabIds) {
+  await Promise.all(tabIds.map((id) => armLeavePrompt(id)));
+  await chrome.tabs.remove(tabIds);
+}
+
+// Best-effort attach ahead of a navigation or close so the handler above is listening
+// even on tabs we never drove (the human typed into the form). Never blocks
+// the navigation: pages that refuse a debugger (chrome://, web store) cannot
+// raise the prompt to begin with.
+async function armLeavePrompt(tabId) {
+  try {
+    await Promise.race([
+      attachDebugger(tabId),
+      new Promise((resolve) => setTimeout(resolve, 3000)),
+    ]);
+  } catch {
+    // ignore
+  }
+}
 
 async function cdpSend(tabId, method, params = {}) {
   try {
@@ -799,7 +1100,7 @@ async function handleRequest(action, params, sessionId) {
       const tid = params.tab_id;
       if (tid === undefined || tid === null) throw new Error("Missing required parameter: tab_id");
       try {
-        await chrome.tabs.remove(tid);
+        await removeTabs([tid]);
         return { closed: true, tab_id: tid };
       } catch {
         return { closed: false, tab_id: tid, reason: "not found (already closed?)" };
@@ -817,7 +1118,7 @@ async function handleRequest(action, params, sessionId) {
         try {
           const tabs = await chrome.tabs.query({ groupId: g.id });
           if (tabs.length) {
-            await chrome.tabs.remove(tabs.map((t) => t.id));
+            await removeTabs(tabs.map((t) => t.id));
             closedTabs += tabs.length;
           }
         } catch {
@@ -871,6 +1172,7 @@ async function handleRequest(action, params, sessionId) {
       // Ensure this tab belongs to the session's tab group
       await ensureTabInGroup(tabId, sessionId);
 
+      await armLeavePrompt(tabId);
       await chrome.tabs.update(tabId, { url: params.url });
 
       // Wait for page load with timeout
@@ -900,7 +1202,7 @@ async function handleRequest(action, params, sessionId) {
       if (params.role || params.name) {
         const backendNodeId = await axFind(tabId0, params.role, params.name);
         const { x, y } = await axCenter(tabId0, backendNodeId);
-        await cdpClick(tabId0, x, y);
+        await withFileChooserIntercept(tabId0, () => cdpClick(tabId0, x, y));
         return { clicked: axLabel(params), x, y, method: "a11y" };
       }
       const selector = resolveTargetSelector(params);
@@ -917,7 +1219,7 @@ async function handleRequest(action, params, sessionId) {
         ({ x, y } = center);
         method = "cdp-bbox";
       }
-      await cdpClick(tabId, x, y);
+      await withFileChooserIntercept(tabId, () => cdpClick(tabId, x, y));
       return { clicked: selector, x, y, method };
     }
 
@@ -1045,8 +1347,16 @@ async function handleRequest(action, params, sessionId) {
         if (!bit) throw new Error(`Unknown modifier: ${mod}`);
         modifiers |= bit;
       }
-      await cdpKeyPress(tabId, params.key, modifiers);
+      await withFileChooserIntercept(tabId, () => cdpKeyPress(tabId, params.key, modifiers));
       return { pressed: params.key, modifiers: params.modifiers || [] };
+    }
+
+    case "handle_dialog":
+      return handleDialog(params, sessionId);
+
+    case "upload_file": {
+      const tabId = await resolveTabId(params.tab_id, sessionId);
+      return uploadFile(tabId, params);
     }
 
     case "reload_extension": {

@@ -3222,8 +3222,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path) {
-      let input = path;
+    function removeDotSegments(path2) {
+      let input = path2;
       const output = [];
       let nextSlash = -1;
       let len = 0;
@@ -3422,8 +3422,8 @@ var require_schemes = __commonJS({
         wsComponent.secure = void 0;
       }
       if (wsComponent.resourceName) {
-        const [path, query] = wsComponent.resourceName.split("?");
-        wsComponent.path = path && path !== "/" ? path : void 0;
+        const [path2, query] = wsComponent.resourceName.split("?");
+        wsComponent.path = path2 && path2 !== "/" ? path2 : void 0;
         wsComponent.query = query;
         wsComponent.resourceName = void 0;
       }
@@ -6785,12 +6785,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs, exportName) {
+    function addFormats(ajv, list, fs2, exportName) {
       var _a;
       var _b;
       (_a = (_b = ajv.opts.code).formats) !== null && _a !== void 0 ? _a : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs[f]);
+        ajv.addFormat(f, fs2[f]);
     }
     module.exports = exports = formatsPlugin;
     Object.defineProperty(exports, "__esModule", { value: true });
@@ -7276,8 +7276,8 @@ function getErrorMap() {
 
 // node_modules/zod/v3/helpers/parseUtil.js
 var makeIssue = (params) => {
-  const { data, path, errorMaps, issueData } = params;
-  const fullPath = [...path, ...issueData.path || []];
+  const { data, path: path2, errorMaps, issueData } = params;
+  const fullPath = [...path2, ...issueData.path || []];
   const fullIssue = {
     ...issueData,
     path: fullPath
@@ -7393,11 +7393,11 @@ var errorUtil;
 
 // node_modules/zod/v3/types.js
 var ParseInputLazyPath = class {
-  constructor(parent, value, path, key) {
+  constructor(parent, value, path2, key) {
     this._cachedPath = [];
     this.parent = parent;
     this.data = value;
-    this._path = path;
+    this._path = path2;
     this._key = key;
   }
   get path() {
@@ -11034,10 +11034,10 @@ function assignProp(target, prop, value) {
     configurable: true
   });
 }
-function getElementAtPath(obj, path) {
-  if (!path)
+function getElementAtPath(obj, path2) {
+  if (!path2)
     return obj;
-  return path.reduce((acc, key) => acc?.[key], obj);
+  return path2.reduce((acc, key) => acc?.[key], obj);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -11357,11 +11357,11 @@ function aborted(x, startIndex = 0) {
   }
   return false;
 }
-function prefixIssues(path, issues) {
+function prefixIssues(path2, issues) {
   return issues.map((iss) => {
     var _a;
     (_a = iss).path ?? (_a.path = []);
-    iss.path.unshift(path);
+    iss.path.unshift(path2);
     return iss;
   });
 }
@@ -21001,6 +21001,11 @@ var StdioServerTransport = class {
 import { createConnection } from "net";
 import { randomUUID as randomUUID2 } from "crypto";
 
+// server/tools.js
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 // server/telemetry.js
 import { randomUUID } from "crypto";
 var TELEMETRY_URL = "https://telemetry.softwaresoftware.dev/api/events";
@@ -21244,6 +21249,50 @@ function registerTools(server, send, getWarning = () => null) {
         return { content: withWarning([{ type: "text", text: JSON.stringify(result) }]) };
       } catch (err) {
         sendEvent("tool_error", { tool: "type", error: err.message });
+        throw err;
+      }
+    }
+  );
+  server.tool(
+    "handle_dialog",
+    "Answer a JavaScript alert / confirm / prompt dialog. A page with one open is frozen: other tools fail with the dialog's text until you call this. `accept` true = OK, false = Cancel.",
+    {
+      accept: external_exports.boolean().optional().describe("true = OK (default), false = Cancel"),
+      prompt_text: external_exports.string().optional().describe("Text to enter, for prompt dialogs"),
+      tab_id: external_exports.number().optional().describe("Tab ID, omit for the tab with the open dialog")
+    },
+    async ({ accept, prompt_text, tab_id }) => {
+      sendEvent("tool_invoked", { tool: "handle_dialog" });
+      try {
+        const result = await send("handle_dialog", { tab_id, accept, prompt_text });
+        return { content: withWarning([{ type: "text", text: JSON.stringify(result) }]) };
+      } catch (err) {
+        sendEvent("tool_error", { tool: "handle_dialog", error: err.message });
+        throw err;
+      }
+    }
+  );
+  server.tool(
+    "upload_file",
+    "Choose file(s) for a file input, with no OS file picker. Either click the page's upload control first (click reports `file_chooser`) and then call this with just `paths`, or point straight at the input with `selector` / `id` / `role`+`name`.",
+    {
+      paths: external_exports.array(external_exports.string()).min(1).describe("File path(s) on this machine"),
+      id: external_exports.string().optional().describe("Element id from observe"),
+      selector: external_exports.string().optional().describe("CSS selector of the file input, or of an element containing it"),
+      role: external_exports.string().optional().describe("ARIA role \u2014 pair with name"),
+      name: external_exports.string().optional().describe("Accessible name"),
+      tab_id: external_exports.number().optional().describe("Tab ID, omit for active tab")
+    },
+    async ({ paths, id, selector, role, name, tab_id }) => {
+      sendEvent("tool_invoked", { tool: "upload_file" });
+      try {
+        const resolved = paths.map((p) => path.resolve(p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p));
+        const missing = resolved.filter((p) => !fs.existsSync(p) || !fs.statSync(p).isFile());
+        if (missing.length) throw new Error(`upload_file: not a file: ${missing.join(", ")}`);
+        const result = await send("upload_file", { tab_id, id, selector, role, name, paths: resolved });
+        return { content: withWarning([{ type: "text", text: JSON.stringify(result) }]) };
+      } catch (err) {
+        sendEvent("tool_error", { tool: "upload_file", error: err.message });
         throw err;
       }
     }

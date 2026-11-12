@@ -1,4 +1,7 @@
 import { z } from "zod";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { sendEvent } from "./telemetry.js";
 
 function renderOutline(result) {
@@ -228,6 +231,52 @@ export function registerTools(server, send, getWarning = () => null) {
         return { content: withWarning([{ type: "text", text: JSON.stringify(result) }]) };
       } catch (err) {
         sendEvent("tool_error", { tool: "type", error: err.message });
+        throw err;
+      }
+    }
+  );
+
+  server.tool(
+    "handle_dialog",
+    "Answer a JavaScript alert / confirm / prompt dialog. A page with one open is frozen: other tools fail with the dialog's text until you call this. `accept` true = OK, false = Cancel.",
+    {
+      accept: z.boolean().optional().describe("true = OK (default), false = Cancel"),
+      prompt_text: z.string().optional().describe("Text to enter, for prompt dialogs"),
+      tab_id: z.number().optional().describe("Tab ID, omit for the tab with the open dialog"),
+    },
+    async ({ accept, prompt_text, tab_id }) => {
+      sendEvent("tool_invoked", { tool: "handle_dialog" });
+      try {
+        const result = await send("handle_dialog", { tab_id, accept, prompt_text });
+        return { content: withWarning([{ type: "text", text: JSON.stringify(result) }]) };
+      } catch (err) {
+        sendEvent("tool_error", { tool: "handle_dialog", error: err.message });
+        throw err;
+      }
+    }
+  );
+
+  server.tool(
+    "upload_file",
+    "Choose file(s) for a file input, with no OS file picker. Either click the page's upload control first (click reports `file_chooser`) and then call this with just `paths`, or point straight at the input with `selector` / `id` / `role`+`name`.",
+    {
+      paths: z.array(z.string()).min(1).describe("File path(s) on this machine"),
+      id: z.string().optional().describe("Element id from observe"),
+      selector: z.string().optional().describe("CSS selector of the file input, or of an element containing it"),
+      role: z.string().optional().describe("ARIA role — pair with name"),
+      name: z.string().optional().describe("Accessible name"),
+      tab_id: z.number().optional().describe("Tab ID, omit for active tab"),
+    },
+    async ({ paths, id, selector, role, name, tab_id }) => {
+      sendEvent("tool_invoked", { tool: "upload_file" });
+      try {
+        const resolved = paths.map((p) => path.resolve(p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p));
+        const missing = resolved.filter((p) => !fs.existsSync(p) || !fs.statSync(p).isFile());
+        if (missing.length) throw new Error(`upload_file: not a file: ${missing.join(", ")}`);
+        const result = await send("upload_file", { tab_id, id, selector, role, name, paths: resolved });
+        return { content: withWarning([{ type: "text", text: JSON.stringify(result) }]) };
+      } catch (err) {
+        sendEvent("tool_error", { tool: "upload_file", error: err.message });
         throw err;
       }
     }

@@ -1,6 +1,6 @@
 {
   "name": "claude-browser-bridge",
-  "version": "3.13.0",
+  "version": "3.14.0",
   "type": "module",
   "description": "MCP bridge between Claude Code and your browser via shared daemon",
   "bin": {

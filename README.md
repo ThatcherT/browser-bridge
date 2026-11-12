@@ -71,6 +71,8 @@ Load the extension from `./extension/` using the same "Load unpacked" flow above
 | Tool | Description |
 |------|-------------|
 | `list_tabs` | List all open tabs with IDs, URLs, and titles |
+| `handle_dialog` | Answer an `alert` / `confirm` / `prompt` dialog (OK, Cancel, prompt text) |
+| `upload_file` | Choose file(s) for a file input without the OS file picker |
 | `close_tab` | Close one tab by id (tidy up a tab you opened) |
 | `close_session_tabs` | Close every tab this session opened (its tab group) |
 | `close_tab_groups` | Close orphaned `(ended)` Claude tab groups (or groups matching a title substring) |
